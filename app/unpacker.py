@@ -188,8 +188,12 @@ def _prepare_layer(blob_path, media_type, expected_diff_id, workdir, index):
     return tar_path
 
 
-def load_and_verify(layout_dir, workdir):
-    """Verify the whole layout; return ordered list of plain layer tar paths."""
+def load_and_verify(layout_dir, workdir, want_config=False):
+    """Verify the whole layout.
+
+    Returns the ordered list of plain layer tar paths; with *want_config* it
+    returns ``(tar_paths, config)`` instead.
+    """
     _read_json(os.path.join(layout_dir, "oci-layout"), "oci-layout")
     index = _read_json(os.path.join(layout_dir, "index.json"), "index.json")
     manifests = index.get("manifests") if isinstance(index, dict) else None
@@ -239,7 +243,7 @@ def load_and_verify(layout_dir, workdir):
         tar_paths.append(
             _prepare_layer(lpath, ldesc.get("mediaType"), diff_ids[i], workdir, i)
         )
-    return tar_paths
+    return (tar_paths, config) if want_config else tar_paths
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +334,12 @@ def _drop_dir_meta(dir_meta, path, include_self):
         dir_meta.pop(key, None)
 
 
+def _container_path(rootfs, path):
+    """Translate an absolute path inside *rootfs* to its container path."""
+    rel = os.path.relpath(path, rootfs).replace(os.sep, "/")
+    return "/" if rel == "." else "/" + rel
+
+
 def _apply_meta(path, member, is_link):
     if not is_link:
         os.chmod(path, member.mode & 0o7777)
@@ -418,7 +428,14 @@ def _apply_entry(tf, member, rel, rootfs, dir_meta):
 # ---------------------------------------------------------------------------
 
 
-def apply_layer(tar_path, rootfs, dir_meta):
+def apply_layer(tar_path, rootfs, dir_meta, layer_no=1, deletions=None):
+    """Apply one layer on top of *rootfs*.
+
+    *deletions* (a list) receives ``(layer_no, marker_path, deleted_path)``
+    for every entry that a whiteout or opaque marker actually removed.  The
+    list is only used to explain later startup failures; it never changes
+    how the layer is applied.
+    """
     try:
         tf = tarfile.open(tar_path, "r:")
     except (tarfile.TarError, OSError) as e:
@@ -430,7 +447,7 @@ def apply_layer(tar_path, rootfs, dir_meta):
             raise UnpackError(f"corrupt layer tar: {e}")
 
         entries = []
-        deletions = []
+        layer_deletions = []
         opaque_dirs = []
         for m in members:
             parts = _normalize_archive_name(m.name, "layer entry")
@@ -438,12 +455,14 @@ def apply_layer(tar_path, rootfs, dir_meta):
                 continue
             base = parts[-1]
             if base == OPAQUE_MARKER:
-                opaque_dirs.append(parts[:-1])
+                opaque_dirs.append((parts[:-1], "/".join(parts)))
             elif base.startswith(WHITEOUT_PREFIX):
                 target_name = base[len(WHITEOUT_PREFIX):]
                 if not target_name:
                     raise UnpackError(f"invalid whiteout entry: {m.name!r}")
-                deletions.append(parts[:-1] + [target_name])
+                layer_deletions.append(
+                    (parts[:-1] + [target_name], "/".join(parts))
+                )
             else:
                 entries.append((m, parts))
 
@@ -451,15 +470,21 @@ def apply_layer(tar_path, rootfs, dir_meta):
         # They are all executed before anything from this layer is written,
         # so a marker can never delete same-layer content regardless of its
         # position inside the layer tar.
-        for target in deletions:
+        for target, marker in layer_deletions:
             p = _resolve_within(rootfs, "/".join(target))
+            if deletions is not None and os.path.lexists(p):
+                deletions.append((layer_no, marker, _container_path(rootfs, p)))
             _remove_existing(p)
             _drop_dir_meta(dir_meta, p, include_self=True)
-        for d in opaque_dirs:
+        for d, marker in opaque_dirs:
             p = _resolve_within(rootfs, "/".join(d)) if d else rootfs
             if os.path.isdir(p):
-                for child in os.listdir(p):
-                    _remove_existing(os.path.join(p, child))
+                prefix = _container_path(rootfs, p).rstrip("/")
+                for child in sorted(os.listdir(p)):
+                    child_path = os.path.join(p, child)
+                    if deletions is not None and os.path.lexists(child_path):
+                        deletions.append((layer_no, marker, prefix + "/" + child))
+                    _remove_existing(child_path)
             _drop_dir_meta(dir_meta, p, include_self=False)
 
         # Phase 2: write this layer's new content in tar order.
@@ -559,22 +584,33 @@ def build_rootfs_tar(rootfs, out_path):
 # ---------------------------------------------------------------------------
 
 
-def unpack_image(upload_path, workdir):
+def unpack_image(upload_path, workdir, check_startup=False):
     """Unpack the uploaded layout tar; return the path of the rootfs.tar.
 
-    Raises UnpackError on any problem; nothing is returned in that case.
+    With *check_startup* the reconstructed rootfs is inspected after all
+    layers are applied, before rootfs.tar is built or returned.  A failing
+    entry point raises :class:`app.startup.StartupError`; no rootfs.tar is
+    produced.  Raises UnpackError on any problem; nothing is returned then.
     """
     layout_dir = os.path.join(workdir, "layout")
     os.makedirs(layout_dir)
     extract_layout(upload_path, layout_dir)
-    layer_tars = load_and_verify(layout_dir, workdir)
+    layer_tars, config = load_and_verify(layout_dir, workdir, want_config=True)
 
     rootfs = os.path.join(workdir, "rootfs")
     os.makedirs(rootfs)
     dir_meta = {}
-    for tar_path in layer_tars:
-        apply_layer(tar_path, rootfs, dir_meta)
+    # Deletion records are only needed to explain startup failures; ordinary
+    # unpacking is untouched.
+    deletions = [] if check_startup else None
+    for index, tar_path in enumerate(layer_tars, start=1):
+        apply_layer(tar_path, rootfs, dir_meta, index, deletions)
     _apply_deferred_dir_meta(dir_meta)
+
+    if check_startup:
+        from .startup import check_startup as run_startup_check
+
+        run_startup_check(rootfs, config, deletions)
 
     out_path = os.path.join(workdir, "rootfs.tar")
     build_rootfs_tar(rootfs, out_path)

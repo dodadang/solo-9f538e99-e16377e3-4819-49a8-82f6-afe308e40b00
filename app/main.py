@@ -9,11 +9,12 @@ import tempfile
 from contextlib import asynccontextmanager
 from functools import partial
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 
 from .sample_image import build_sample_image
+from .startup import StartupError
 from .unpacker import CHUNK, UnpackError, unpack_image
 
 logger = logging.getLogger("oci-unpacker")
@@ -47,6 +48,10 @@ app = FastAPI(
         "* whiteouts / opaque markers only delete lower-layer content;\n"
         "* hardlink overwrite is byte-safe for the other end;\n"
         "* paths and links can never escape the per-request sandbox;\n"
+        "* `release=true` additionally checks that the configured "
+        "Entrypoint/Cmd can start (amd64 ELF / absolute shebang, ELF PT_INTERP "
+        "loader) and reports layer/marker attribution when a whiteout or "
+        "opaque marker actually deleted the interpreter or loader;\n"
         "* any missing/corrupt/illegal input fails the whole request.\n\n"
         "Try it: download `GET /sample-image`, then upload it to `POST /unpack`."
     ),
@@ -94,8 +99,8 @@ def sample_image():
     responses={
         200: {"content": {"application/x-tar": {}}},
         400: {
-            "description": "Missing blobs, corrupt data, digest/diff_id mismatch "
-            "or illegal paths -- nothing is returned."
+            "description": "Missing blobs, corrupt data, digest/diff_id mismatch, "
+            "illegal paths, or a failed startup check -- no rootfs.tar is returned."
         },
     },
 )
@@ -103,7 +108,20 @@ def unpack(
     file: UploadFile = File(
         ..., description="OCI Image Layout tar containing exactly one manifest"
     ),
+    release: bool = Query(
+        False,
+        description="Release mode: check that the configured Entrypoint/Cmd can "
+        "start before returning rootfs.tar. A failing check returns 400 with "
+        "the entry point, the failing path and the reason.",
+    ),
+    release_form: bool | None = Form(
+        None,
+        alias="release",
+        description="Same as the `release` query parameter; convenient for "
+        "multipart form uploads (e.g. `curl -F release=true`).",
+    ),
 ):
+    release_mode = release or bool(release_form)
     # Every request gets its own scratch directory: requests never interfere
     # with each other, and a failed request leaves nothing behind.
     work = tempfile.mkdtemp(prefix="req-", dir=WORK_ROOT)
@@ -111,7 +129,11 @@ def unpack(
         upload_path = os.path.join(work, "upload.tar")
         with open(upload_path, "wb") as out:
             shutil.copyfileobj(file.file, out, CHUNK)
-        rootfs_tar = unpack_image(upload_path, work)
+        rootfs_tar = unpack_image(upload_path, work, check_startup=release_mode)
+    except StartupError as exc:
+        shutil.rmtree(work, ignore_errors=True)
+        # Release mode failures return only the diagnostics, never a rootfs.
+        return JSONResponse(status_code=400, content={"detail": exc.as_detail()})
     except UnpackError as exc:
         shutil.rmtree(work, ignore_errors=True)
         raise HTTPException(status_code=400, detail=str(exc))
